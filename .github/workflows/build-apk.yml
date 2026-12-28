@@ -1,0 +1,169 @@
+name: Build WebView APK
+run-name: APK ${{ inputs.build_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: Bot build identifier
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Create Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f app/package.json ]; then
+            cp -R app "$RUNNER_TEMP/web-src"
+            cd "$RUNNER_TEMP/web-src"
+            npm install --no-audit --no-fund --legacy-peer-deps
+            npm run build
+            if [ -f dist/index.html ]; then SITE="$PWD/dist"
+            elif [ -f build/index.html ]; then SITE="$PWD/build"
+            else echo "Нет dist/index.html или build/index.html"; exit 1
+            fi
+            if [ -f smoke.flag ]; then
+              python3 -m http.server 4173 -d "$SITE" >/dev/null 2>&1 &
+              mkdir -p "$RUNNER_TEMP/smoke"
+              cd "$RUNNER_TEMP/smoke"
+              npm init -y >/dev/null
+              npm install playwright@1
+              npx playwright install --with-deps chromium
+              cat > smoke.mjs <<'JS'
+          import { chromium } from 'playwright';
+          const browser = await chromium.launch({ args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
+          const problems = [];
+          for (const [width, height] of [[390, 780], [800, 390]]) {
+            const page = await browser.newPage({ viewport: { width, height }, hasTouch: true });
+            const at = width + 'x' + height + ': ';
+            page.on('pageerror', e => problems.push(at + e.message));
+            await page.goto('http://127.0.0.1:4173/');
+            await page.waitForTimeout(4000);
+            let usable = 0;
+            for (const b of await page.locator('button:visible').all()) {
+              try { await b.click({ trial: true, timeout: 1000 }); usable++; } catch {}
+            }
+            if (!usable) problems.push(at + 'на первом экране нет доступной кнопки button');
+            else {
+              try { await page.locator('button:visible').first().click({ timeout: 2000 }); } catch {}
+              await page.waitForTimeout(2000);
+              if (!(await page.locator('#root *:visible').count())) problems.push(at + 'пустой экран после нажатия');
+            }
+            await page.close();
+          }
+          await browser.close();
+          if (problems.length) { console.log('SMOKE ERROR', problems); process.exit(1); }
+          JS
+              node smoke.mjs
+              cd "$RUNNER_TEMP/web-src"
+            fi
+          else
+            test -f "$GITHUB_WORKSPACE/index.html"
+            SITE=""
+          fi
+          mkdir -p "$RUNNER_TEMP/apk-project/www"
+          cd "$RUNNER_TEMP/apk-project"
+          npm init -y >/dev/null
+          npm install @capacitor/core@8 @capacitor/cli@8 @capacitor/android@8
+          if [ -n "$SITE" ]; then
+            cp -R "$SITE/." www/
+          else
+            if [ -d "$GITHUB_WORKSPACE/public" ]; then
+              cp -R "$GITHUB_WORKSPACE/public/." www/
+            fi
+            cp "$GITHUB_WORKSPACE/index.html" www/index.html
+          fi
+          if [ -f "$GITHUB_WORKSPACE/apk-app.json" ]; then
+            cp "$GITHUB_WORKSPACE/apk-app.json" capacitor.config.json
+          else
+            printf '%s' '{"appId":"com.webgame.app","appName":"Web Game","webDir":"www"}' > capacitor.config.json
+          fi
+          if grep -Fq 'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js' www/index.html; then
+            curl --fail --location --retry 3 \
+              https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js \
+              -o www/three-r128.min.js
+            sed -i 's|https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js|three-r128.min.js|g' www/index.html
+          fi
+          npx cap add android
+          npx cap sync android
+
+      - name: Apply orientation and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/apk-project"
+          python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from html.parser import HTMLParser
+          from pathlib import Path
+
+          class Meta(HTMLParser):
+              landscape = False
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == "meta" and a.get("name") == "orientation":
+                      self.landscape = a.get("content") == "landscape"
+
+          parser = Meta()
+          parser.feed(Path("www/index.html").read_text(encoding="utf-8-sig"))
+
+          ns = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", ns)
+          path = Path("android/app/src/main/AndroidManifest.xml")
+          doc = ET.parse(path)
+          root = doc.getroot()
+
+          custom = Path(os.environ["GITHUB_WORKSPACE"]) / "app/AndroidManifest.xml"
+          if custom.exists():
+              key = "{%s}name" % ns
+              existing = {el.get(key) for el in root.findall("uses-permission")}
+              for perm in ET.parse(custom).getroot().findall("uses-permission"):
+                  if perm.get(key) and perm.get(key) not in existing:
+                      root.insert(0, perm)
+                      existing.add(perm.get(key))
+
+          if parser.landscape:
+              for activity in root.findall(".//activity"):
+                  if activity.get("{%s}name" % ns, "").endswith("MainActivity"):
+                      activity.set("{%s}screenOrientation" % ns, "sensorLandscape")
+
+          doc.write(path, encoding="utf-8", xml_declaration=True)
+          PY
+          if [ -f "$GITHUB_WORKSPACE/debug.keystore" ]; then
+            KEY_DIR="${ANDROID_USER_HOME:-$HOME/.android}"
+            mkdir -p "$KEY_DIR"
+            cp "$GITHUB_WORKSPACE/debug.keystore" "$KEY_DIR/debug.keystore"
+          fi
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/game-debug.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webview-apk
+          path: ${{ runner.temp }}/game-debug.apk
+          if-no-files-found: error
+          retention-days: 7
